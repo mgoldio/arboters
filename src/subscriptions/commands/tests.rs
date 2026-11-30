@@ -38,7 +38,7 @@ fn started(pool: PgPool) -> ActorRef<Commands> {
         active_leagues,
     )
     .listen();
-    Commands::spawn(Commands::new(vec![listener]))
+    Commands::spawn(Commands::new(vec![listener], None))
 }
 
 async fn reply(commands: &ActorRef<Commands>, message: IncomingMessage) -> String {

@@ -7,33 +7,68 @@ use kameo::message::{Context, Message};
 use kameo::{Actor, Reply};
 
 use crate::chat::{IncomingMessage, OutgoingMessage};
+use crate::natural_language::{CommandReading, ReadCommand, ReadingFailed};
 
 pub(crate) const UNRECOGNIZED: &str =
     "I don't know that command. Send `help` to see the commands I know.";
 
-trait Hear: Send + Sync {
-    fn hear(&self, message: &IncomingMessage) -> Option<BoxFuture<'static, Handling>>;
+type Answer = BoxFuture<'static, Handling>;
+
+type ReadThen<'a> = Box<dyn FnOnce(Option<&CommandReading>) -> Option<Answer> + Send + 'a>;
+
+enum Heard<'a> {
+    Parsed(Option<Answer>),
+    Unparsed(ReadThen<'a>),
 }
 
-struct Domain<T: Send + 'static, P> {
+trait Hear: Send + Sync {
+    fn reads(&self) -> bool;
+    fn hear<'a>(&'a self, message: &'a IncomingMessage) -> Heard<'a>;
+}
+
+type Read<A> = Box<dyn Fn(&CommandReading) -> Option<A> + Send + Sync>;
+
+struct Domain<T: Send + 'static, A, P, B> {
     parse: P,
+    read: Option<Read<A>>,
+    build: B,
     answerer: ReplyRecipient<T, Handling>,
 }
 
-impl<T, P> Hear for Domain<T, P>
-where
-    T: fmt::Debug + Send + 'static,
-    P: Fn(&IncomingMessage) -> Option<T> + Send + Sync,
-{
-    fn hear(&self, message: &IncomingMessage) -> Option<BoxFuture<'static, Handling>> {
-        let found = (self.parse)(message)?;
+impl<T: fmt::Debug + Send + 'static, A, P, B> Domain<T, A, P, B> {
+    fn ask(&self, command: Option<T>) -> Option<Answer> {
+        let command = command?;
         let answerer = self.answerer.clone();
         Some(Box::pin(async move {
-            answerer.ask(found).await.unwrap_or_else(|error| {
+            answerer.ask(command).await.unwrap_or_else(|error| {
                 tracing::warn!(error = ?error, "listener failed to take a command");
                 Handling::Declined
             })
         }))
+    }
+}
+
+impl<T, A, P, B> Hear for Domain<T, A, P, B>
+where
+    T: fmt::Debug + Send + 'static,
+    A: Send + Sync,
+    P: Fn(&IncomingMessage) -> Option<A> + Send + Sync,
+    B: Fn(&IncomingMessage, Option<A>) -> Option<T> + Send + Sync,
+{
+    fn reads(&self) -> bool {
+        self.read.is_some()
+    }
+
+    fn hear<'a>(&'a self, message: &'a IncomingMessage) -> Heard<'a> {
+        match (self.parse)(message) {
+            Some(action) => Heard::Parsed(self.ask((self.build)(message, Some(action)))),
+            None => Heard::Unparsed(Box::new(move |reading| {
+                let action = reading
+                    .zip(self.read.as_ref())
+                    .and_then(|(reading, read)| read(reading));
+                self.ask((self.build)(message, action))
+            })),
+        }
     }
 }
 
@@ -46,13 +81,46 @@ pub enum Handling {
 pub struct Listener(Box<dyn Hear>);
 
 impl Listener {
+    /// Listens for a domain: `parse` reads a command by the domain's rules, `build` turns what was
+    /// read, or nothing, into the command its actor takes, and the actor answers it.
     #[must_use]
-    pub fn new<T, P>(parse: P, answerer: ReplyRecipient<T, Handling>) -> Self
+    pub fn new<T, A, P, B>(parse: P, build: B, answerer: ReplyRecipient<T, Handling>) -> Self
     where
         T: fmt::Debug + Send + 'static,
-        P: Fn(&IncomingMessage) -> Option<T> + Send + Sync + 'static,
+        A: Send + Sync + 'static,
+        P: Fn(&IncomingMessage) -> Option<A> + Send + Sync + 'static,
+        B: Fn(&IncomingMessage, Option<A>) -> Option<T> + Send + Sync + 'static,
     {
-        Self(Box::new(Domain { parse, answerer }))
+        Self(Box::new(Domain {
+            parse,
+            read: None,
+            build,
+            answerer,
+        }))
+    }
+
+    /// Listens as `new` does, and also reads what the natural language model read in a command no
+    /// domain's rules parse.
+    #[must_use]
+    pub fn reading<T, A, P, R, B>(
+        parse: P,
+        read: R,
+        build: B,
+        answerer: ReplyRecipient<T, Handling>,
+    ) -> Self
+    where
+        T: fmt::Debug + Send + 'static,
+        A: Send + Sync + 'static,
+        P: Fn(&IncomingMessage) -> Option<A> + Send + Sync + 'static,
+        R: Fn(&CommandReading) -> Option<A> + Send + Sync + 'static,
+        B: Fn(&IncomingMessage, Option<A>) -> Option<T> + Send + Sync + 'static,
+    {
+        Self(Box::new(Domain {
+            parse,
+            read: Some(Box::new(read)),
+            build,
+            answerer,
+        }))
     }
 }
 
@@ -62,15 +130,34 @@ impl fmt::Debug for Listener {
     }
 }
 
+pub type Reader = ReplyRecipient<ReadCommand, CommandReading, ReadingFailed>;
+
 #[derive(Debug)]
 pub struct Commands {
     listeners: Vec<Listener>,
+    reader: Option<Reader>,
 }
 
 impl Commands {
     #[must_use]
-    pub const fn new(listeners: Vec<Listener>) -> Self {
-        Self { listeners }
+    pub const fn new(listeners: Vec<Listener>, reader: Option<Reader>) -> Self {
+        Self { listeners, reader }
+    }
+
+    async fn read(&self, message: &IncomingMessage) -> Option<CommandReading> {
+        let reader = self.reader.as_ref()?;
+        if !self
+            .listeners
+            .iter()
+            .any(|Listener(listener)| listener.reads())
+        {
+            return None;
+        }
+        reader
+            .ask(ReadCommand(message.text.clone()))
+            .await
+            .inspect_err(|error| tracing::warn!(error = ?error, "the command could not be read"))
+            .ok()
     }
 }
 
@@ -94,10 +181,21 @@ impl Message<IncomingMessage> for Commands {
         message: IncomingMessage,
         _: &mut Context<Self, Self::Reply>,
     ) -> OutgoingMessage {
-        let matched = self
+        let heard: Vec<Heard<'_>> = self
             .listeners
             .iter()
-            .filter_map(|Listener(listener)| listener.hear(&message));
+            .map(|Listener(listener)| listener.hear(&message))
+            .collect();
+        let parsed = heard.iter().any(|heard| matches!(heard, Heard::Parsed(_)));
+        let reading = if parsed {
+            None
+        } else {
+            self.read(&message).await
+        };
+        let matched = heard.into_iter().filter_map(|heard| match heard {
+            Heard::Parsed(answer) => answer,
+            Heard::Unparsed(read) => read(reading.as_ref()),
+        });
         let answers: Vec<String> = join_all(matched)
             .await
             .into_iter()

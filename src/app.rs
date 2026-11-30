@@ -20,6 +20,7 @@ use crate::health::{Health, HealthCheck};
 use crate::heltour::{self, ActiveLeagues, Heltour};
 use crate::league_games::Reporter;
 use crate::lichess;
+use crate::natural_language::{self, NaturalLanguage, ReadCommand};
 use crate::responses::{PostgresResponses, Responder, ResponseCommands};
 use crate::status::{Shutdown, Signal, Status};
 use crate::subscriptions::{Notifier, PostgresSubscriptions, SubscriptionCommands};
@@ -45,6 +46,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         start_subscription_commands(&config, &subscriptions, &active_leagues);
     let (response_commands, responses_listener) = start_response_commands(&config, &http, &pool);
 
+    let natural_language = load_natural_language(config.natural_language.clone()).await?;
+
     let (health_check, health) = start_health(&config, &http, &pool, heltour.clone(), &lichess_api);
     let status = Status::spawn((status, health.clone()));
     let conversations = Conversations::spawn(
@@ -52,6 +55,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         &config.zulip,
         &messenger,
         vec![subscriptions_listener, responses_listener],
+        natural_language,
     );
     let responding = Responding::start(
         response_commands,
@@ -163,6 +167,18 @@ fn start_response_commands(
     .listen()
 }
 
+async fn load_natural_language(
+    config: Option<natural_language::Config>,
+) -> anyhow::Result<Option<NaturalLanguage>> {
+    let Some(config) = config else {
+        tracing::info!("commands are read by their rules alone");
+        return Ok(None);
+    };
+    let natural_language =
+        tokio::task::spawn_blocking(move || NaturalLanguage::load(&config)).await??;
+    Ok(Some(natural_language))
+}
+
 fn start_health(
     config: &Config,
     http: &reqwest::Client,
@@ -258,6 +274,16 @@ impl Games {
     }
 }
 
+async fn natural_language_stopped(
+    natural_language: Option<&ActorRef<NaturalLanguage>>,
+) -> anyhow::Error {
+    let Some(natural_language) = natural_language else {
+        return std::future::pending().await;
+    };
+    natural_language.wait_for_shutdown().await;
+    anyhow::anyhow!("natural language stopped unexpectedly")
+}
+
 async fn reporter_stopped(reporter: Option<&ActorRef<Reporter>>) -> anyhow::Error {
     let Some(reporter) = reporter else {
         return std::future::pending().await;
@@ -283,6 +309,7 @@ fn exit_with(down: anyhow::Result<Signal>, http_exit: anyhow::Result<()>) -> any
 }
 
 struct Conversations {
+    natural_language: Option<ActorRef<NaturalLanguage>>,
     commands: ActorRef<Commands>,
     inbox: ActorRef<Inbox>,
 }
@@ -293,27 +320,40 @@ impl Conversations {
         zulip: &zulip::Config,
         messenger: &ZulipMessenger,
         listeners: Vec<Listener>,
+        natural_language: Option<NaturalLanguage>,
     ) -> Self {
-        let commands = Commands::spawn(Commands::new(listeners));
+        let natural_language = natural_language.map(NaturalLanguage::spawn);
+        let reader = natural_language
+            .as_ref()
+            .map(|natural_language| natural_language.clone().reply_recipient::<ReadCommand>());
+        let commands = Commands::spawn(Commands::new(listeners, reader));
         let inbox = Inbox::spawn(Inbox::new(
             http.clone(),
             zulip,
             messenger.clone(),
             commands.clone().reply_recipient(),
         ));
-        Self { commands, inbox }
+        Self {
+            natural_language,
+            commands,
+            inbox,
+        }
     }
 
     async fn stopped(&self) -> anyhow::Error {
         tokio::select! {
             () = self.commands.wait_for_shutdown() => anyhow::anyhow!("commands stopped unexpectedly"),
             () = self.inbox.wait_for_shutdown() => anyhow::anyhow!("zulip inbox stopped unexpectedly"),
+            error = natural_language_stopped(self.natural_language.as_ref()) => error,
         }
     }
 
     async fn stop(&self) {
         stop(&self.inbox).await;
         stop(&self.commands).await;
+        if let Some(natural_language) = &self.natural_language {
+            stop(natural_language).await;
+        }
     }
 }
 

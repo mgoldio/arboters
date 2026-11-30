@@ -12,7 +12,7 @@ mod labels;
 mod model;
 mod text;
 
-pub use config::Config;
+pub use config::{Config, Probability};
 pub use labels::{Argument, Event, Intent, LabelsError};
 pub use model::{LoadError, ReadError};
 
@@ -30,13 +30,40 @@ pub struct ArgumentText {
     pub text: String,
 }
 
-/// What the model reads in a command: every intent, most likely first, the event when the most
-/// likely intent has events, and the arguments it found.
+/// What the model reads in a command.
+///
+/// Every intent, most likely first, the event when the most likely intent has events, the
+/// arguments it found, and how likely the most likely intent must be to be trusted, unless a
+/// reader asks for another `confidence`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandReading {
     pub commands: Vec<Chance>,
     pub event: Option<Event>,
     pub arguments: Vec<ArgumentText>,
+    pub confidence: Probability,
+}
+
+impl CommandReading {
+    #[must_use]
+    pub fn confident(&self) -> Option<Intent> {
+        self.intent(self.confidence)
+    }
+
+    #[must_use]
+    pub fn intent(&self, confidence: Probability) -> Option<Intent> {
+        self.commands
+            .first()
+            .filter(|chance| chance.probability >= confidence.into_inner())
+            .map(|chance| chance.intent)
+    }
+
+    #[must_use]
+    pub fn argument(&self, argument: Argument) -> Option<&str> {
+        self.arguments
+            .iter()
+            .find(|found| found.argument == argument)
+            .map(|found| found.text.as_str())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,12 +82,14 @@ pub struct ReadCommand(pub CommandText);
 #[derive(Debug)]
 pub struct NaturalLanguage {
     model: Arc<Mutex<Model>>,
+    confidence: Probability,
 }
 
 impl NaturalLanguage {
     pub fn load(config: &Config) -> Result<Self, LoadError> {
         Ok(Self {
             model: Arc::new(Mutex::new(Model::load(config)?)),
+            confidence: config.confidence,
         })
     }
 }
@@ -83,14 +112,21 @@ impl Message<ReadCommand> for NaturalLanguage {
     async fn handle(
         &mut self,
         ReadCommand(text): ReadCommand,
-        _: &mut Context<Self, Self::Reply>,
+        context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let model = Arc::clone(&self.model);
-        tokio::task::spawn_blocking(move || {
+        let confidence = self.confidence;
+        let reading = tokio::task::spawn_blocking(move || {
             let mut model = model.lock().map_err(|_| ReadingFailed::Poisoned)?;
-            Ok(model.read_command(&text)?)
+            Ok(model.read_command(&text, confidence)?)
         })
-        .await?
+        .await
+        .unwrap_or_else(|stopped| Err(ReadingFailed::Stopped(stopped)));
+        if let Err(error @ (ReadingFailed::Poisoned | ReadingFailed::Stopped(_))) = &reading {
+            tracing::error!(error = %error, "the model can no longer read");
+            context.stop();
+        }
+        reading
     }
 }
 

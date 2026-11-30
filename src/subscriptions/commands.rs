@@ -1,5 +1,6 @@
 mod league_lookup;
 mod parsing;
+mod reading;
 mod spelling;
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use crate::chat::{
 use crate::commands::{Handling, Listener};
 use crate::game_monitor::GameEventKind;
 use crate::heltour::{ActiveLeagues, League, league};
+use crate::natural_language::CommandReading;
 
 use super::model::{NewSubscription, Remover, SubscriptionId, SubscriptionSource};
 use super::{Subscriptions, SubscriptionsError};
@@ -477,12 +479,13 @@ fn describe(
 
 impl<R: Subscriptions> SubscriptionCommands<R> {
     pub fn listen(self) -> (ActorRef<Self>, Listener) {
-        let lichess = self.lichess.clone();
+        let parsed = self.lichess.clone();
+        let read = self.lichess.clone();
         let subscription_commands = Self::spawn(self);
-        let listener = Listener::new(
-            move |message: &IncomingMessage| {
-                SubscriptionCommand::new(message, parse(&message.text, &lichess))
-            },
+        let listener = Listener::reading(
+            move |message: &IncomingMessage| parse(&message.text, &parsed),
+            move |reading: &CommandReading| reading::read(reading, &read),
+            SubscriptionCommand::new,
             subscription_commands
                 .clone()
                 .reply_recipient::<SubscriptionCommand>(),

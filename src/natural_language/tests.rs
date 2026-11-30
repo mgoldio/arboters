@@ -12,6 +12,7 @@ fn configured() -> Config {
         model: path("ARBOTERS_NATURAL_LANGUAGE__MODEL"),
         onnx_runtime: path("ARBOTERS_NATURAL_LANGUAGE__ONNX_RUNTIME"),
         threads: None,
+        confidence: Probability::default(),
     }
 }
 

@@ -31,7 +31,10 @@ resources = lambda release: Release -> [apps.Deployment] {
     _labels = {"app.kubernetes.io/name": "arboters"}
     _image = "${IMAGE_REPOSITORY}:${release.image_version}"
     _environment = [core.EnvFromSource {secretRef = core.SecretEnvSource {name = release.secret_name}}]
-    _settings = [core.EnvVar {name = "ARBOTERS_HELTOUR__BASE_URL", value = release.heltour_base_url}]
+    _settings = [
+        core.EnvVar {name = "ARBOTERS_HELTOUR__BASE_URL", value = release.heltour_base_url}
+        core.EnvVar {name = "ARBOTERS_NATURAL_LANGUAGE__THREADS", value = "4"}
+    ]
     _hardened = core.SecurityContext {
         allowPrivilegeEscalation = False
         readOnlyRootFilesystem = True
@@ -73,8 +76,8 @@ resources = lambda release: Release -> [apps.Deployment] {
                                 livenessProbe = http_probe("/livez", 10, 3)
                                 readinessProbe = http_probe("/readyz", 5, 2)
                                 resources = core.ResourceRequirements {
-                                    requests = {cpu = "50m", memory = "64Mi"}
-                                    limits = {memory = "256Mi"}
+                                    requests = {cpu = "50m", memory = "768Mi"}
+                                    limits = {memory = "1Gi"}
                                 }
                                 securityContext = _hardened
                                 volumeMounts = [core.VolumeMount {name = "tmp", mountPath = "/tmp"}]

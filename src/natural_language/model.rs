@@ -8,7 +8,7 @@ use tokenizers::Tokenizer;
 
 use super::labels::{Intent, Labels, LabelsError, Tag};
 use super::text::{Line, TokenizerError, runs};
-use super::{ArgumentText, Chance, CommandReading, Config};
+use super::{ArgumentText, Chance, CommandReading, Config, Probability};
 use crate::chat::CommandText;
 
 #[derive(Debug, thiserror::Error)]
@@ -82,7 +82,11 @@ impl Model {
         })
     }
 
-    pub fn read_command(&mut self, text: &CommandText) -> Result<CommandReading, ReadError> {
+    pub fn read_command(
+        &mut self,
+        text: &CommandText,
+        confidence: Probability,
+    ) -> Result<CommandReading, ReadError> {
         let line = Line::new(&self.tokenizer, &self.labels.prefix, text.as_str())?;
         let tokens = line.ids().len();
         let states = self.states(line.ids())?;
@@ -126,6 +130,7 @@ impl Model {
             commands,
             event,
             arguments,
+            confidence,
         })
     }
 

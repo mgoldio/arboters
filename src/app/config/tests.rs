@@ -70,6 +70,11 @@ fn the_variables_deployments_set_are_recognized() {
         jail.set_env("ARBOTERS_LICHESS__TOKEN", "lip_secret");
         jail.set_env("ARBOTERS_STATUS__CHANNEL", "arboters-status");
         jail.set_env("ARBOTERS_LEAGUE_GAMES__REPORT", "true");
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__MODEL", "/nix/store/model");
+        jail.set_env(
+            "ARBOTERS_NATURAL_LANGUAGE__ONNX_RUNTIME",
+            "/nix/store/onnxruntime/lib/libonnxruntime.so",
+        );
         load(jail).unwrap();
     });
 }
