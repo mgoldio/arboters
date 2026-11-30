@@ -1,28 +1,48 @@
 mod league_lookup;
 mod parsing;
+mod reading;
 mod spelling;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 
 use kameo::Actor;
-use kameo::actor::{ActorRef, Spawn};
+use kameo::actor::{ActorRef, ReplyRecipient, Spawn};
 use kameo::message::{Context, Message};
 use tokio::sync::watch;
 use url::Url;
 
 use crate::chat::{
-    ChannelName, ChatUserId, Conversation, IncomingMessage, MessageId, OutgoingMessage, Revision,
-    Role, TopicName,
+    ChannelName, ChatUserId, Confirmation, Conversation, IncomingMessage, MessageId,
+    OutgoingMessage, Revision, Role, TopicName,
 };
 use crate::commands::{Handling, Listener};
 use crate::game_monitor::GameEventKind;
 use crate::heltour::{ActiveLeagues, League, league};
+use crate::natural_language::CommandReading;
 
 use super::model::{NewSubscription, Remover, SubscriptionId, SubscriptionSource};
 use super::{Subscriptions, SubscriptionsError};
 use parsing::{Audience, Draft, IS_OVER, Mistake, Problem, STARTS, Tell, parse};
 use spelling::Found;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    Tell(Tell),
+    Remove(SubscriptionId),
+}
+
+#[derive(Debug)]
+enum Write {
+    Subscribe(NewSubscription),
+    Remove(SubscriptionId),
+}
+
+#[derive(Debug)]
+struct Confirmed {
+    asker: Asker,
+    write: Write,
+}
 
 #[derive(Debug)]
 pub struct SubscriptionCommands<R> {
@@ -37,6 +57,7 @@ pub struct SubscriptionCommands<R> {
 pub enum Action {
     Help,
     Tell(Tell),
+    Propose(Proposal),
     List,
     Remove(SubscriptionId),
     Mistake(Mistake),
@@ -101,28 +122,94 @@ impl<R: Subscriptions> SubscriptionCommands<R> {
         }
     }
 
-    async fn answer(&mut self, asker: &Asker, action: Action) -> Option<String> {
+    async fn answer(
+        &mut self,
+        asker: Asker,
+        action: Action,
+        recipient: ReplyRecipient<Confirmed, OutgoingMessage>,
+    ) -> Handling {
+        let requester = &asker;
         let outcome = match action {
-            Action::Help => Ok(self.help(asker)),
-            Action::Tell(tell) => match self.request(asker, tell) {
-                Ok(subscription) => self.subscribe(asker, subscription).await,
-                Err(refusal) => Ok(self.unchanged(asker, refusal)),
+            Action::Propose(proposal) => return self.propose(asker, proposal, recipient),
+            Action::Help => Ok(self.help(requester)),
+            Action::Tell(tell) => match self.request(requester, tell) {
+                Ok(subscription) => self.subscribe(requester, subscription).await,
+                Err(refusal) => Ok(self.unchanged(requester, refusal)),
             },
-            Action::List => self.list(asker).await,
-            Action::Remove(id) => self.remove(asker, id).await,
-            Action::Mistake(mistake) => Ok(self.unchanged(asker, self.explain(asker, mistake))),
+            Action::List => self.list(requester).await,
+            Action::Remove(id) => self.remove(requester, id).await,
+            Action::Mistake(mistake) => {
+                Ok(self.unchanged(requester, self.explain(requester, mistake)))
+            }
             Action::EditedAway => {
-                return self.earlier_subscription(asker).map(|id| {
-                    format!(
-                        "Subscription `{id}` is unchanged. Send `help` to see the commands I know."
-                    )
-                });
+                let Some(id) = self.earlier_subscription(requester) else {
+                    return Handling::Declined;
+                };
+                Ok(format!(
+                    "Subscription `{id}` is unchanged. Send `help` to see the commands I know."
+                ))
             }
         };
-        Some(outcome.unwrap_or_else(|error| {
-            tracing::error!(error = %error, cause = ?std::error::Error::source(&error), "subscription command failed");
-            "Something went wrong on my side. Please try again later.".to_owned()
-        }))
+        Handling::Answered(outcome_message(outcome))
+    }
+
+    fn propose(
+        &self,
+        asker: Asker,
+        proposal: Proposal,
+        recipient: ReplyRecipient<Confirmed, OutgoingMessage>,
+    ) -> Handling {
+        let (effect, write) = match proposal {
+            Proposal::Tell(tell) => {
+                let subscription = match self.request(&asker, tell) {
+                    Ok(subscription) => subscription,
+                    Err(reason) => {
+                        return Handling::Answered(OutgoingMessage::new(
+                            self.unchanged(&asker, reason),
+                        ));
+                    }
+                };
+                let games = match &subscription.source {
+                    SubscriptionSource::League => "any game".to_owned(),
+                    SubscriptionSource::Player(player) => format!("a game by {player}"),
+                    SubscriptionSource::Team(team) => format!("a game by {}", team.as_str()),
+                };
+                let event = match subscription.event {
+                    GameEventKind::GameStarted => "starts",
+                    GameEventKind::GameFinished => "ends",
+                };
+                let mut effect = format!(
+                    "I’ll DM you when {games} {event} in {}.",
+                    subscription.league
+                );
+                if let Some((id, earlier)) = self.subscribed_by.get(&asker.message)
+                    && asker.revision == Revision::Edited
+                {
+                    if *earlier == subscription {
+                        return Handling::Answered(OutgoingMessage::new(format!(
+                            "Subscription `{id}` is unchanged."
+                        )));
+                    }
+                    effect = format!("{effect} This replaces subscription `{id}`.");
+                }
+                (effect, Write::Subscribe(subscription))
+            }
+            Proposal::Remove(id) => (
+                format!("I’ll remove subscription `{id}`."),
+                Write::Remove(id),
+            ),
+        };
+        let confirmation = Confirmation::new(move |role| async move {
+            let asker = Asker { role, ..asker };
+            recipient.ask(Confirmed { asker, write }).await.unwrap_or_else(|error| {
+                tracing::warn!(error = ?error, "the subscription command could not be confirmed");
+                OutgoingMessage::new("I could not complete that subscription command.".to_owned())
+            })
+        });
+        Handling::Confirm(
+            OutgoingMessage::new(format!("{effect} React 👍 to this message to confirm.")),
+            confirmation,
+        )
     }
 
     fn unchanged(&self, asker: &Asker, reply: String) -> String {
@@ -332,6 +419,9 @@ impl<R: Subscriptions> SubscriptionCommands<R> {
     fn explain(&self, asker: &Asker, mistake: Mistake) -> String {
         match mistake {
             Mistake::Tell(problem, draft) => self.correct(asker, problem, &draft),
+            Mistake::Team => "I can subscribe you to one player or a whole league. Team subscriptions are unavailable.".to_owned(),
+            Mistake::Round => "I can subscribe you across rounds. Round-specific subscriptions are unavailable.".to_owned(),
+            Mistake::Ambiguous => "Please specify one subscription change at a time.".to_owned(),
             Mistake::Subscription => "Use `tell me when <event> in <league>` to add a subscription, `subscription list` to see yours, or `subscription remove <id>` to remove one.".to_owned(),
             Mistake::Id => {
                 "A subscription id is a number. Use `subscription list` to see yours.".to_owned()
@@ -399,6 +489,13 @@ impl<R: Subscriptions> SubscriptionCommands<R> {
             ),
         }
     }
+}
+
+fn outcome_message(result: Result<String, SubscriptionsError>) -> OutgoingMessage {
+    OutgoingMessage::new(result.unwrap_or_else(|error| {
+        tracing::error!(error = %error, cause = ?std::error::Error::source(&error), "subscription command failed");
+        "Something went wrong on my side. Please try again later.".to_owned()
+    }))
 }
 
 fn remover(asker: &Asker) -> Remover {
@@ -477,12 +574,13 @@ fn describe(
 
 impl<R: Subscriptions> SubscriptionCommands<R> {
     pub fn listen(self) -> (ActorRef<Self>, Listener) {
-        let lichess = self.lichess.clone();
+        let parsed = self.lichess.clone();
+        let read = self.lichess.clone();
         let subscription_commands = Self::spawn(self);
-        let listener = Listener::new(
-            move |message: &IncomingMessage| {
-                SubscriptionCommand::new(message, parse(&message.text, &lichess))
-            },
+        let listener = Listener::reading(
+            move |message: &IncomingMessage| parse(&message.text, &parsed),
+            move |reading: &CommandReading| reading::read(reading, &read),
+            SubscriptionCommand::new,
             subscription_commands
                 .clone()
                 .reply_recipient::<SubscriptionCommand>(),
@@ -509,14 +607,26 @@ impl<R: Subscriptions> Message<SubscriptionCommand> for SubscriptionCommands<R> 
     async fn handle(
         &mut self,
         SubscriptionCommand { asker, action }: SubscriptionCommand,
-        _: &mut Context<Self, Self::Reply>,
+        context: &mut Context<Self, Self::Reply>,
     ) -> Handling {
         self.active = self.active_leagues.borrow().clone();
-        self.answer(&asker, action)
+        self.answer(asker, action, context.actor_ref().clone().reply_recipient())
             .await
-            .map_or(Handling::Declined, |reply| {
-                Handling::Answered(OutgoingMessage::new(reply))
-            })
+    }
+}
+
+impl<R: Subscriptions> Message<Confirmed> for SubscriptionCommands<R> {
+    type Reply = OutgoingMessage;
+
+    async fn handle(
+        &mut self,
+        Confirmed { asker, write }: Confirmed,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> OutgoingMessage {
+        outcome_message(match write {
+            Write::Subscribe(subscription) => self.subscribe(&asker, subscription).await,
+            Write::Remove(id) => self.remove(&asker, id).await,
+        })
     }
 }
 

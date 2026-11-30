@@ -68,7 +68,7 @@ impl Bot {
         )
         .listen();
         Self {
-            commands: Commands::spawn(Commands::new(vec![listener])),
+            commands: Commands::spawn(Commands::new(vec![listener], None)),
             responses,
             next_id: AtomicU64::new(1),
         }

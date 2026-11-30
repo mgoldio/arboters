@@ -41,6 +41,7 @@ fn with_only_the_required_variables_set_every_other_setting_takes_its_default() 
         assert_eq!(config.game_recheck.interval, Duration::from_mins(15));
         assert_eq!(config.telemetry.log_format, LogFormat::Json);
         assert!(!config.league_games.report);
+        assert!(config.natural_language.is_none());
     });
 }
 
@@ -70,7 +71,38 @@ fn the_variables_deployments_set_are_recognized() {
         jail.set_env("ARBOTERS_LICHESS__TOKEN", "lip_secret");
         jail.set_env("ARBOTERS_STATUS__CHANNEL", "arboters-status");
         jail.set_env("ARBOTERS_LEAGUE_GAMES__REPORT", "true");
-        load(jail).unwrap();
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__MODEL", "/nix/store/model");
+        jail.set_env(
+            "ARBOTERS_NATURAL_LANGUAGE__ONNX_RUNTIME",
+            "/nix/store/onnxruntime/lib/libonnxruntime.so",
+        );
+        assert!(load(jail).unwrap().natural_language.is_some());
+    });
+}
+
+#[test]
+fn disabling_natural_language_works_with_or_without_model_paths() {
+    in_clean_environment(|jail| {
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__ENABLED", "false");
+        assert!(load(jail).unwrap().natural_language.is_none());
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__MODEL", "/missing/model");
+        jail.set_env(
+            "ARBOTERS_NATURAL_LANGUAGE__ONNX_RUNTIME",
+            "/missing/runtime",
+        );
+        assert!(load(jail).unwrap().natural_language.is_none());
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__ENABLED", "true");
+        assert!(load(jail).unwrap().natural_language.is_some());
+    });
+}
+
+#[test]
+fn enabling_natural_language_requires_both_model_paths() {
+    in_clean_environment(|jail| {
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__ENABLED", "true");
+        assert!(load(jail).is_err());
+        jail.set_env("ARBOTERS_NATURAL_LANGUAGE__MODEL", "/model");
+        assert!(load(jail).is_err());
     });
 }
 

@@ -15,6 +15,13 @@ const OTHER_MEMBER: ChatUserId = ChatUserId(12);
 const ACTIVE_LEAGUES: &str = "The active leagues are `classical`, `rapid`, `blitz960`.";
 
 fn started(pool: PgPool) -> ActorRef<Commands> {
+    started_with_reader(pool, None)
+}
+
+fn started_with_reader(
+    pool: PgPool,
+    reader: Option<crate::commands::Reader>,
+) -> ActorRef<Commands> {
     let league = |tag, name, minutes| League {
         tag: league::Tag::try_new(tag).unwrap(),
         name: league::Name::try_new(name).unwrap(),
@@ -38,7 +45,7 @@ fn started(pool: PgPool) -> ActorRef<Commands> {
         active_leagues,
     )
     .listen();
-    Commands::spawn(Commands::new(vec![listener]))
+    Commands::spawn(Commands::new(vec![listener], reader))
 }
 
 async fn reply(commands: &ActorRef<Commands>, message: IncomingMessage) -> String {
@@ -713,5 +720,144 @@ async fn messages_that_are_not_subscription_commands_are_unrecognized(pool: PgPo
     assert_eq!(
         reply(&commands, dm(MEMBER, "who plays today?")).await,
         UNRECOGNIZED
+    );
+}
+
+struct Readings(std::collections::VecDeque<CommandReading>);
+
+impl Actor for Readings {
+    type Args = Self;
+    type Error = Infallible;
+
+    fn on_start(
+        readings: Self,
+        _: ActorRef<Self>,
+    ) -> impl Future<Output = Result<Self, Self::Error>> + Send {
+        std::future::ready(Ok(readings))
+    }
+}
+
+impl Message<crate::natural_language::ReadCommand> for Readings {
+    type Reply = Result<CommandReading, crate::natural_language::ReadingFailed>;
+
+    fn handle(
+        &mut self,
+        _: crate::natural_language::ReadCommand,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> impl Future<Output = Self::Reply> + Send {
+        std::future::ready(Ok(self.0.pop_front().unwrap()))
+    }
+}
+
+#[sqlx::test]
+async fn inferred_writes_wait_for_confirmation_and_use_the_proposed_change(pool: PgPool) {
+    use crate::natural_language::{Argument, Event, Intent};
+    use crate::testing::reading;
+
+    let reader = Readings::spawn(Readings(
+        [
+            reading(
+                Intent::Tell,
+                1.0,
+                Some(Event::Starts),
+                &[(Argument::League, "rapid")],
+            ),
+            reading(
+                Intent::Tell,
+                1.0,
+                Some(Event::Ends),
+                &[(Argument::League, "rapid"), (Argument::Player, "alice")],
+            ),
+            reading(
+                Intent::SubscriptionRemove,
+                1.0,
+                None,
+                &[(Argument::SubscriptionId, "#2")],
+            ),
+        ]
+        .into(),
+    ));
+    let commands = started_with_reader(pool, Some(reader.reply_recipient()));
+    let original = dm(MEMBER, "ping me when games start in rapid");
+    let list = dm(MEMBER, "subscription list");
+
+    let mut add = commands.ask(original.clone()).await.unwrap();
+    assert!(add.markdown().contains("any game starts in rapid"));
+    assert_eq!(
+        reply(&commands, list.clone()).await,
+        "You have no subscriptions."
+    );
+    assert!(
+        add.confirmations
+            .pop()
+            .unwrap()
+            .confirm(Role::Member)
+            .await
+            .markdown()
+            .contains("Subscription `1`")
+    );
+
+    let mut replace = commands
+        .ask(edited(&original, "ping me when alice finishes in rapid"))
+        .await
+        .unwrap();
+    assert!(replace.markdown().contains("a game by alice ends in rapid"));
+    assert!(replace.markdown().contains("replaces subscription `1`"));
+    assert!(reply(&commands, list.clone()).await.contains("- `1`:"));
+    replace
+        .confirmations
+        .pop()
+        .unwrap()
+        .confirm(Role::Member)
+        .await;
+    let changed = reply(&commands, list.clone()).await;
+    assert!(changed.contains("- `2`:"));
+    assert!(!changed.contains("- `1`:"));
+
+    let mut remove = commands.ask(dm(MEMBER, "stop #2 pls")).await.unwrap();
+    assert!(remove.markdown().contains("remove subscription `2`"));
+    assert_eq!(reply(&commands, list.clone()).await, changed);
+    assert_eq!(
+        remove
+            .confirmations
+            .pop()
+            .unwrap()
+            .confirm(Role::Member)
+            .await
+            .markdown(),
+        "Removed subscription `2`."
+    );
+    assert_eq!(reply(&commands, list).await, "You have no subscriptions.");
+}
+
+#[sqlx::test]
+async fn removal_uses_the_requesters_role_at_confirmation(pool: PgPool) {
+    use crate::natural_language::{Argument, Intent};
+    use crate::testing::reading;
+
+    let reader = Readings::spawn(Readings(
+        [reading(
+            Intent::SubscriptionRemove,
+            1.0,
+            None,
+            &[(Argument::SubscriptionId, "#1")],
+        )]
+        .into(),
+    ));
+    let commands = started_with_reader(pool, Some(reader.reply_recipient()));
+    reply(&commands, dm(MEMBER, "tell me when a game starts in rapid")).await;
+
+    let mut prompt = commands.ask(dm(MODERATOR, "stop #1 pls")).await.unwrap();
+    let result = prompt
+        .confirmations
+        .pop()
+        .unwrap()
+        .confirm(Role::Member)
+        .await;
+    assert!(result.markdown().contains("You have no subscription"));
+    assert!(
+        reply(&commands, dm(MEMBER, "subscription list"))
+            .await
+            .contains("- `1`:")
     );
 }

@@ -8,6 +8,9 @@ use crate::heltour::league;
 use crate::lichess::{
     Clock, Color, Game, GameId, GameState, GameStatus, Player, Speed, UserId, Variant,
 };
+use crate::natural_language::{
+    Argument, ArgumentText, Chance, CommandReading, Event, Intent, Probability,
+};
 
 pub const CLASSICAL_CLOCK: Clock = Clock {
     initial_seconds: 2700,
@@ -77,6 +80,31 @@ pub fn fixture(white: &str, black: &str) -> Fixture {
         time_control: Some(CLASSICAL_CLOCK),
         variant: Variant::Standard,
         rated: true,
+    }
+}
+
+/// What the model reads when it is `probability` sure of `intent`, trusted from the default
+/// confidence.
+pub fn reading(
+    intent: Intent,
+    probability: f32,
+    event: Option<Event>,
+    arguments: &[(Argument, &str)],
+) -> CommandReading {
+    CommandReading {
+        commands: vec![Chance {
+            intent,
+            probability,
+        }],
+        event,
+        arguments: arguments
+            .iter()
+            .map(|&(argument, text)| ArgumentText {
+                argument,
+                text: text.to_owned(),
+            })
+            .collect(),
+        confidence: Probability::default(),
     }
 }
 

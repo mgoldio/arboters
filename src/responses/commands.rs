@@ -1,4 +1,5 @@
 mod parsing;
+mod reading;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -18,6 +19,7 @@ use super::model::{NewResponse, Response, ResponseId};
 use super::phrase::{Matching, Phrase};
 use super::{MessageReader, ReadError, Responses, ResponsesError};
 use parsing::{Mistake, parse};
+use reading::read;
 
 const PREVIEW_LENGTH: usize = 60;
 const REFUSAL: &str = "Only moderators can manage saved responses.";
@@ -230,10 +232,10 @@ impl<R: Responses, L: MessageReader> ResponseCommands<R, L> {
     pub fn listen(self) -> (ActorRef<Self>, Listener) {
         let site = self.site.clone();
         let response_commands = Self::spawn(self);
-        let listener = Listener::new(
-            move |message: &IncomingMessage| {
-                ResponseCommand::new(message, parse(&message.text, &site))
-            },
+        let listener = Listener::reading(
+            move |message: &IncomingMessage| parse(&message.text, &site),
+            read,
+            ResponseCommand::new,
             response_commands
                 .clone()
                 .reply_recipient::<ResponseCommand>(),

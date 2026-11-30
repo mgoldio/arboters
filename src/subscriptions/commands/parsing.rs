@@ -67,6 +67,9 @@ pub enum Problem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mistake {
+    Team,
+    Round,
+    Ambiguous,
     Tell(Problem, Draft),
     Subscription,
     Id,
@@ -315,7 +318,7 @@ fn event(phrase: &[&str]) -> Option<GameEventKind> {
         .find_map(|(known, event)| (*known == words.as_slice()).then_some(*event))
 }
 
-fn player(written: &str, lichess: &Url) -> Option<lichess::UserId> {
+pub(super) fn player(written: &str, lichess: &Url) -> Option<lichess::UserId> {
     let without_scheme = |address: &'_ str| -> String {
         let address = address.split_once("://").map_or(address, |(_, rest)| rest);
         address.strip_prefix("www.").unwrap_or(address).to_owned()
