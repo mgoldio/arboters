@@ -9,8 +9,8 @@ use kameo::message::{Context, Message};
 use tokio::task::JoinHandle;
 
 use crate::chat::{
-    ChatUserId, CommandText, Conversation, IncomingMessage, MessageId, MessageText,
-    OutgoingMessage, Overhear, OverheardMessage, Revision, Role,
+    ChatUserId, CommandReply, CommandText, Confirmation, Conversation, IncomingMessage, MessageId,
+    MessageText, OutgoingMessage, Overhear, OverheardMessage, Revision, Role,
 };
 
 use super::api::{Api, ApiError, Bot, Delivery, Edit, Event, Flag, Place};
@@ -22,10 +22,18 @@ pub struct Inbox {
     api: Api,
     config: InboxConfig,
     messenger: ZulipMessenger,
-    commands: ReplyRecipient<IncomingMessage, OutgoingMessage>,
+    commands: ReplyRecipient<IncomingMessage, CommandReply>,
     overhearers: Vec<Recipient<OverheardMessage>>,
+    pending: HashMap<MessageId, Pending>,
     exchanges: HashMap<MessageId, Exchange>,
     reading: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    requester: ChatUserId,
+    conversation: Conversation,
+    confirmations: Vec<Confirmation>,
 }
 
 #[derive(Debug)]
@@ -38,6 +46,11 @@ struct Exchange {
 pub enum Received {
     Sent(IncomingMessage),
     Edited(EditedText),
+    Invalidate(MessageId),
+    Confirm {
+        reply: MessageId,
+        sender: ChatUserId,
+    },
 }
 
 #[derive(Debug)]
@@ -57,7 +70,7 @@ impl Inbox {
         http: reqwest::Client,
         config: &Config,
         messenger: ZulipMessenger,
-        commands: ReplyRecipient<IncomingMessage, OutgoingMessage>,
+        commands: ReplyRecipient<IncomingMessage, CommandReply>,
     ) -> Self {
         Self {
             api: Api::new(http, config),
@@ -65,12 +78,20 @@ impl Inbox {
             messenger,
             commands,
             overhearers: Vec::new(),
+            pending: HashMap::new(),
             exchanges: HashMap::new(),
             reading: None,
         }
     }
 
     async fn reply(&mut self, message: IncomingMessage) {
+        let earlier = self
+            .exchanges
+            .get(&message.id)
+            .and_then(|exchange| exchange.reply);
+        if message.revision == Revision::Original && earlier.is_some() {
+            return;
+        }
         let answer = match self.commands.ask(message.clone()).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -78,11 +99,11 @@ impl Inbox {
                 return;
             }
         };
-        let earlier = self
-            .exchanges
-            .get(&message.id)
-            .and_then(|exchange| exchange.reply);
-        let reply = match earlier {
+        let CommandReply {
+            message: answer,
+            confirmations,
+        } = answer;
+        let reply = match earlier.filter(|_| confirmations.is_empty()) {
             Some(reply) => match self.messenger.edit(&message.reply_to, reply, &answer).await {
                 Ok(()) => Some(reply),
                 Err(error) => {
@@ -98,6 +119,18 @@ impl Inbox {
                 }
             },
         };
+        if let Some(reply) = reply
+            && !confirmations.is_empty()
+        {
+            self.pending.insert(
+                reply,
+                Pending {
+                    requester: message.sender,
+                    conversation: message.reply_to.clone(),
+                    confirmations,
+                },
+            );
+        }
         self.exchanges.insert(
             message.id,
             Exchange {
@@ -105,6 +138,57 @@ impl Inbox {
                 reply,
             },
         );
+    }
+
+    async fn invalidate(&mut self, original: MessageId) {
+        let Some(exchange) = self.exchanges.get(&original) else {
+            return;
+        };
+        let Some(reply) = exchange.reply else { return };
+        if self.pending.remove(&reply).is_some() {
+            let notice = OutgoingMessage::new(
+                "This confirmation expired when the command was edited.".to_owned(),
+            );
+            if let Err(error) = self
+                .messenger
+                .edit(&exchange.reply_to, reply, &notice)
+                .await
+            {
+                tracing::warn!(error = %error, "could not mark confirmation expired");
+            }
+        }
+    }
+
+    async fn confirm(&mut self, reply: MessageId, sender: ChatUserId) {
+        if self
+            .pending
+            .get(&reply)
+            .is_none_or(|pending| pending.requester != sender)
+        {
+            return;
+        }
+        let role = match self.api.role_of(sender).await {
+            Ok(role) => role,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not check the confirming user's role");
+                return;
+            }
+        };
+        let Some(pending) = self.pending.remove(&reply) else {
+            return;
+        };
+        let mut results = Vec::new();
+        for confirmation in pending.confirmations {
+            results.push(confirmation.confirm(role).await.markdown().to_owned());
+        }
+        let answer = OutgoingMessage::new(results.join("\n\n"));
+        if let Err(error) = self
+            .messenger
+            .edit(&pending.conversation, reply, &answer)
+            .await
+        {
+            tracing::warn!(error = %error, "could not update the confirmation prompt");
+        }
     }
 }
 
@@ -161,6 +245,8 @@ impl Message<Received> for Inbox {
 
     async fn handle(&mut self, received: Received, _: &mut Context<Self, Self::Reply>) {
         let message = match received {
+            Received::Invalidate(id) => return self.invalidate(id).await,
+            Received::Confirm { reply, sender } => return self.confirm(reply, sender).await,
             Received::Sent(message) => message,
             Received::Edited(edited) => {
                 let Some(exchange) = self.exchanges.get(&edited.id) else {
@@ -322,7 +408,39 @@ async fn hand_over(
 ) -> ControlFlow<()> {
     let addressed = match event {
         Event::Message(delivery) => addressed(bot, delivery),
-        Event::Edit(edit) => edited(bot, edit),
+        Event::Edit(edit) => {
+            if !edit.rendering_only && edit.content.is_some() {
+                let Some(inbox) = inbox.upgrade() else {
+                    return ControlFlow::Break(());
+                };
+                if inbox
+                    .tell(Received::Invalidate(edit.message_id))
+                    .await
+                    .is_err()
+                {
+                    return ControlFlow::Break(());
+                }
+            }
+            edited(bot, edit)
+        }
+        Event::Reaction(reaction) => {
+            if reaction.confirms() {
+                let Some(inbox) = inbox.upgrade() else {
+                    return ControlFlow::Break(());
+                };
+                if inbox
+                    .tell(Received::Confirm {
+                        reply: reaction.message_id,
+                        sender: reaction.user_id,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return ControlFlow::Break(());
+                }
+            }
+            None
+        }
     };
     let Some(mut addressed) = addressed else {
         return ControlFlow::Continue(());

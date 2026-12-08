@@ -138,15 +138,25 @@ impl Actor for Answerer {
 }
 
 impl Message<IncomingMessage> for Answerer {
-    type Reply = OutgoingMessage;
+    type Reply = CommandReply;
 
     fn handle(
         &mut self,
         message: IncomingMessage,
         _: &mut Context<Self, Self::Reply>,
-    ) -> impl Future<Output = OutgoingMessage> + Send {
+    ) -> impl Future<Output = CommandReply> + Send {
+        let confirmations = if message.text.as_str() == "please confirm" {
+            vec![Confirmation::new(|role| async move {
+                OutgoingMessage::new(format!("confirmed by {role:?}"))
+            })]
+        } else {
+            Vec::new()
+        };
         self.heard.send(message).unwrap();
-        std::future::ready(OutgoingMessage::new(ANSWER.to_owned()))
+        std::future::ready(CommandReply {
+            message: OutgoingMessage::new(ANSWER.to_owned()),
+            confirmations,
+        })
     }
 }
 
@@ -388,14 +398,14 @@ fn games_topic() -> Conversation {
 }
 
 #[tokio::test]
-async fn the_queue_is_registered_for_messages_and_their_edits_in_raw_markdown() {
+async fn the_queue_is_registered_for_messages_edits_and_reactions_in_raw_markdown() {
     let (mut zulip, _) = FakeZulip::start().await;
 
     let registration = within_a_while(zulip.registrations.recv()).await;
 
     assert_eq!(
         registration["event_types"],
-        r#"["message","update_message"]"#
+        r#"["message","update_message","reaction"]"#
     );
     assert_eq!(registration["apply_markdown"], "false");
 }
@@ -711,4 +721,42 @@ async fn an_ordinary_channel_message_is_overheard_and_never_handed_out_as_a_comm
     );
     assert_eq!(within_a_while(heard.recv()).await.text.as_str(), "help");
     assert_eq!(within_a_while(heard.recv()).await.text.as_str(), "gg");
+}
+
+fn reaction(id: i64, sender: u64, reply: u64) -> Value {
+    json!({"id": id, "type": "reaction", "op": "add", "user_id": sender,
+           "message_id": reply, "reaction_type": "unicode_emoji", "emoji_code": "1f44d"})
+}
+
+#[tokio::test]
+async fn only_the_requesters_added_thumbs_up_confirms_the_current_prompt_once() {
+    let (mut zulip, _heard) = FakeZulip::start().await;
+    zulip.deliver(json!([direct_message(1, MEMBER, "please confirm")]));
+    within_a_while(zulip.sent.recv()).await;
+    zulip.deliver(json!([edit(2, 1001, MEMBER, "please confirm", &[])]));
+    within_a_while(zulip.edits.recv()).await;
+    within_a_while(zulip.sent.recv()).await;
+    let mut removed = reaction(5, MEMBER, 5001);
+    removed["op"] = json!("remove");
+    let mut custom = reaction(6, MEMBER, 5001);
+    custom["reaction_type"] = json!("realm_emoji");
+    zulip.deliver(json!([
+        reaction(3, MEMBER, 5000),
+        reaction(4, MODERATOR, 5001),
+        removed,
+        custom,
+        direct_message(7, MEMBER, "barrier")
+    ]));
+    within_a_while(zulip.sent.recv()).await;
+    assert!(zulip.edits.try_recv().is_err());
+    zulip.deliver(json!([
+        reaction(8, MEMBER, 5001),
+        reaction(9, MEMBER, 5001),
+        direct_message(10, MEMBER, "barrier")
+    ]));
+    let (reply, edit) = within_a_while(zulip.edits.recv()).await;
+    assert_eq!(reply, 5001);
+    assert_eq!(edit["content"], "confirmed by Member");
+    within_a_while(zulip.sent.recv()).await;
+    assert!(zulip.edits.try_recv().is_err());
 }

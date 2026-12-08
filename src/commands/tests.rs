@@ -9,7 +9,7 @@ struct Word(&'static str);
 
 #[derive(Debug)]
 struct Answerer {
-    handling: Handling,
+    answer: Option<OutgoingMessage>,
     heard: mpsc::UnboundedSender<&'static str>,
 }
 
@@ -34,12 +34,12 @@ impl Message<Word> for Answerer {
         _: &mut Context<Self, Self::Reply>,
     ) -> impl Future<Output = Handling> + Send {
         self.heard.send(word).unwrap();
-        std::future::ready(self.handling.clone())
+        std::future::ready(
+            self.answer
+                .clone()
+                .map_or(Handling::Declined, Handling::Answered),
+        )
     }
-}
-
-fn answers(markdown: &str) -> Handling {
-    Handling::Answered(OutgoingMessage::new(markdown.to_owned()))
 }
 
 fn message(text: &str) -> IncomingMessage {
@@ -57,10 +57,11 @@ fn message(text: &str) -> IncomingMessage {
 
 fn listening(
     word: &'static str,
-    handling: Handling,
+    answer: Option<&str>,
 ) -> (Listener, mpsc::UnboundedReceiver<&'static str>) {
     let (heard, received) = mpsc::unbounded_channel();
-    let answerer = Answerer::spawn(Answerer { handling, heard });
+    let answer = answer.map(|text| OutgoingMessage::new(text.to_owned()));
+    let answerer = Answerer::spawn(Answerer { answer, heard });
     let listener = Listener::new(
         move |message: &IncomingMessage| {
             message
@@ -76,8 +77,8 @@ fn listening(
 
 #[tokio::test]
 async fn only_listeners_whose_parser_matches_are_asked() {
-    let (help, mut help_heard) = listening("help", answers("help"));
-    let (tell, mut tell_heard) = listening("tell", answers("tell"));
+    let (help, mut help_heard) = listening("help", Some("help"));
+    let (tell, mut tell_heard) = listening("tell", Some("tell"));
     let commands = Commands::spawn(Commands::new(vec![help, tell]));
 
     let reply = commands.ask(message("tell me")).await.unwrap();
@@ -89,8 +90,8 @@ async fn only_listeners_whose_parser_matches_are_asked() {
 
 #[tokio::test]
 async fn answers_are_joined_in_the_order_of_the_listeners() {
-    let (subscriptions, _subscriptions_heard) = listening("help", answers("subscriptions"));
-    let (responses, _responses_heard) = listening("help", answers("responses"));
+    let (subscriptions, _subscriptions_heard) = listening("help", Some("subscriptions"));
+    let (responses, _responses_heard) = listening("help", Some("responses"));
     let commands = Commands::spawn(Commands::new(vec![subscriptions, responses]));
 
     let reply = commands.ask(message("help")).await.unwrap();
@@ -100,7 +101,7 @@ async fn answers_are_joined_in_the_order_of_the_listeners() {
 
 #[tokio::test]
 async fn a_message_no_parser_matches_is_unrecognized() {
-    let (help, _help_heard) = listening("help", answers("help"));
+    let (help, _help_heard) = listening("help", Some("help"));
     let commands = Commands::spawn(Commands::new(vec![help]));
 
     let reply = commands.ask(message("hello")).await.unwrap();
@@ -110,7 +111,7 @@ async fn a_message_no_parser_matches_is_unrecognized() {
 
 #[tokio::test]
 async fn a_message_every_match_declines_is_unrecognized() {
-    let (help, mut help_heard) = listening("help", Handling::Declined);
+    let (help, mut help_heard) = listening("help", None);
     let commands = Commands::spawn(Commands::new(vec![help]));
 
     let reply = commands.ask(message("help")).await.unwrap();

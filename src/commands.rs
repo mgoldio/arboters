@@ -6,7 +6,7 @@ use kameo::actor::{ActorRef, ReplyRecipient};
 use kameo::message::{Context, Message};
 use kameo::{Actor, Reply};
 
-use crate::chat::{IncomingMessage, OutgoingMessage};
+use crate::chat::{CommandReply, Confirmation, IncomingMessage, OutgoingMessage};
 
 pub(crate) const UNRECOGNIZED: &str =
     "I don't know that command. Send `help` to see the commands I know.";
@@ -37,9 +37,10 @@ where
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Reply)]
+#[derive(Debug, Reply)]
 pub enum Handling {
     Answered(OutgoingMessage),
+    Confirm(OutgoingMessage, Confirmation),
     Declined,
 }
 
@@ -87,29 +88,37 @@ impl Actor for Commands {
 }
 
 impl Message<IncomingMessage> for Commands {
-    type Reply = OutgoingMessage;
+    type Reply = CommandReply;
 
     async fn handle(
         &mut self,
         message: IncomingMessage,
         _: &mut Context<Self, Self::Reply>,
-    ) -> OutgoingMessage {
+    ) -> CommandReply {
         let matched = self
             .listeners
             .iter()
             .filter_map(|Listener(listener)| listener.hear(&message));
-        let answers: Vec<String> = join_all(matched)
-            .await
-            .into_iter()
-            .filter_map(|handling| match handling {
-                Handling::Answered(answer) => Some(answer.markdown().to_owned()),
-                Handling::Declined => None,
-            })
-            .collect();
-        if answers.is_empty() {
-            return OutgoingMessage::new(UNRECOGNIZED.to_owned());
+        let mut answers = Vec::new();
+        let mut confirmations = Vec::new();
+        for handling in join_all(matched).await {
+            let answer = match handling {
+                Handling::Answered(answer) => answer,
+                Handling::Confirm(prompt, confirmation) => {
+                    confirmations.push(confirmation);
+                    prompt
+                }
+                Handling::Declined => continue,
+            };
+            answers.push(answer.markdown().to_owned());
         }
-        OutgoingMessage::new(answers.join("\n\n"))
+        if answers.is_empty() {
+            answers.push(UNRECOGNIZED.to_owned());
+        }
+        CommandReply {
+            message: OutgoingMessage::new(answers.join("\n\n")),
+            confirmations,
+        }
     }
 }
 

@@ -80,6 +80,50 @@ pub struct Batch {
 pub enum Event {
     Message(Delivery),
     Edit(Edit),
+    Reaction(Reaction),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Reaction {
+    pub message_id: MessageId,
+    pub user_id: ChatUserId,
+    op: ReactionOp,
+    #[serde(rename = "reaction_type")]
+    kind: ReactionType,
+    emoji_code: Emoji,
+}
+
+impl Reaction {
+    pub const fn confirms(&self) -> bool {
+        matches!(
+            (&self.op, &self.kind, &self.emoji_code),
+            (ReactionOp::Add, ReactionType::Unicode, Emoji::ThumbsUp)
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReactionOp {
+    Add,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+enum ReactionType {
+    #[serde(rename = "unicode_emoji")]
+    Unicode,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+enum Emoji {
+    #[serde(rename = "1f44d")]
+    ThumbsUp,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +217,7 @@ struct Numbered {
 enum EventKind {
     Message,
     UpdateMessage,
+    Reaction,
     #[serde(other)]
     Other,
 }
@@ -278,7 +323,7 @@ impl Api {
         let response = self
             .request(Method::POST, "register")
             .form(&[
-                ("event_types", r#"["message","update_message"]"#),
+                ("event_types", r#"["message","update_message","reaction"]"#),
                 ("apply_markdown", "false"),
                 ("all_public_streams", "true"),
             ])
@@ -311,6 +356,7 @@ impl Api {
             let read = match numbered.kind {
                 EventKind::Message => Delivery::deserialize(&event).map(Event::Message),
                 EventKind::UpdateMessage => Edit::deserialize(&event).map(Event::Edit),
+                EventKind::Reaction => Reaction::deserialize(&event).map(Event::Reaction),
                 EventKind::Other => continue,
             };
             match read {
